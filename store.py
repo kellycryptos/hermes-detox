@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -124,6 +125,8 @@ class EvidenceStore:
         self.db_path = db_path if db_path is not None else get_db_path()
         self._local = threading.local()
         self._connections: List[sqlite3.Connection] = []
+        self._conn_owner: Dict[int, "threading.Thread"] = {}
+        self._conn_used: Dict[int, float] = {}
 
     def is_available(self) -> bool:
         """Return True if storage backend is available with a valid database path."""
@@ -145,18 +148,58 @@ class EvidenceStore:
                 cls._instance.close()
                 cls._instance = None
 
+    # Hermes invokes the transform hooks from worker threads. A connection per
+    # thread therefore leaks ~2 fds (db + WAL) per tool call unless the handle is
+    # released, and self._connections keeps a strong reference for the life of the
+    # process. Measured on a long-running gateway: 232 leaked handles to detox.db
+    # and 232 to its WAL (82% of the process's 564 fds), which crossed the 4,096
+    # launchd soft limit and took the gateway down.
+    IDLE_SECONDS = 300
+
+    def _reap_connections(self) -> None:
+        """Close handles whose owning thread exited or which have gone idle."""
+        now = time.monotonic()
+        current = threading.current_thread()
+        keep: List[sqlite3.Connection] = []
+        for conn in self._connections:
+            owner = self._conn_owner.get(id(conn))
+            last = self._conn_used.get(id(conn), 0.0)
+            # Key on the Thread object, not its ident: CPython reuses ident
+            # values, so a recycled ident makes a dead thread look alive.
+            dead = owner is not None and not owner.is_alive()
+            idle = owner is not current and (now - last) > self.IDLE_SECONDS
+            if dead or idle:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                self._conn_owner.pop(id(conn), None)
+                self._conn_used.pop(id(conn), None)
+            else:
+                keep.append(conn)
+        self._connections[:] = keep
+
     def _get_conn(self) -> sqlite3.Connection:
-        """Get thread-local SQLite connection."""
+        """Get the calling thread's SQLite connection, reopening if reaped."""
         if self.db_path is None:
             raise RuntimeError("EvidenceStore storage is unavailable (plugin_data_dir could not be resolved)")
         conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.execute("SELECT 1")
+            except Exception:
+                conn = None
+                self._local.conn = None
         if conn is None:
             with self._lock:
                 conn = getattr(self._local, "conn", None)
                 if conn is None:
+                    self._reap_connections()
                     conn = _init_db_connection(self.db_path)
                     self._local.conn = conn
                     self._connections.append(conn)
+                    self._conn_owner[id(conn)] = threading.current_thread()
+        self._conn_used[id(conn)] = time.monotonic()
         return conn
 
     def close(self) -> None:
@@ -168,6 +211,8 @@ class EvidenceStore:
                 except Exception:
                     pass
             self._connections.clear()
+            self._conn_owner.clear()
+            self._conn_used.clear()
         if hasattr(self._local, "conn"):
             self._local.conn = None
 
